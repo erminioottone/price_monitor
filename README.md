@@ -1,6 +1,6 @@
 # Price Monitor
 
-Monitors prices via GitHub Actions — runs every Friday and sends an email report only when a price drops.
+Monitors prices via GitHub Actions — runs daily and sends an email report only when a price drops.
 
 Goal: track warm / waterproof technical mountain jackets for winter in Toulouse (mild, wet winters, roughly 0–12 °C), plus existing freediving gear.
 
@@ -18,18 +18,11 @@ Goal: track warm / waterproof technical mountain jackets for winter in Toulouse 
 
 First run after adding a product records its baseline price without sending an email.
 
-## How each site is read
+## How a price is verified
 
-| Site | Platform | Method |
-|------|----------|--------|
-| K-Way (k-way.fr) | Shopify | Native `/products/<handle>.json` endpoint (no key needed) |
-| Montura (montura.com) | Shopify | Native `/products/<handle>.json` endpoint (no key needed) |
-| Molchanovs | Shopify | Native `.json` endpoint |
-| Rab (rab.equipment) | Magento | Generic HTML parsing (JSON-LD, `.price`, `data-price-amount`, meta `product:price:amount`) |
-| Patagonia | Salesforce Commerce | Generic HTML parsing + ScraperAPI fallback |
-| Arc'teryx | Custom | Generic HTML parsing + ScraperAPI fallback |
-
-Cloudflare-protected pages are fetched via ScraperAPI (free tier: 1000 req/month) which renders pages with a real headless browser. Sign up at https://www.scraperapi.com and add `SCRAPERAPI_KEY` as a GitHub Actions secret. Without it, those products are skipped on failure.
+- Shopify: the public product JSON must match the configured product handle. The monitor checks availability and matches the variant ID or SKU when configured. If no variant is chosen, all in-stock variants must have the same price.
+- Other stores: the public product page must identify the exact product and provide an in-stock structured offer in the configured currency. Related products, aggregate minimums, ambiguous prices and unverified currencies are not used.
+- If Shopify JSON omits its currency, the public product page must verify the same offer and amount. Blocked pages and pages without verifiable offers are reported as failed checks, not treated as unchanged prices.
 
 ## One-time setup (10 minutes)
 
@@ -47,16 +40,19 @@ Settings > Secrets and variables > Actions > New repository secret:
 | SMTP_USER | your-gmail@gmail.com |
 | SMTP_PASS | Gmail App Password (16-char) |
 | NOTIFY_EMAIL | email to receive alerts |
-| SCRAPERAPI_KEY | (optional) for Cloudflare-protected sites |
 
 ### 4. Gmail App Password
 Enable 2FA then go to https://myaccount.google.com/apppasswords
 
 ### 5. Test it
-GitHub repo > Actions > "Price Monitor" > "Run workflow"
+GitHub repo > Actions > "Price Monitor" > "Run workflow" (select main). This is a live price check and can send alerts. Pull requests run offline fixture tests only: python -m unittest discover -s tests -v.
 
 ## Schedule
-Runs every Friday at 09:00 UTC (11:00 Paris time). Sends an email only if the price dropped since the previous check. The first run after adding a product records its baseline price without sending an email.
+
+Runs daily at 09:00 UTC (10:00 Paris time in winter, 11:00 in summer). Open the workflow run summary to see how many checks succeeded or failed and which products need attention. Failed checks leave their previous history untouched and don't send alerts for those products.
+
+Qualifying drops are compared against the last verified observation for the same product URL, currency and offer selection. The first verified observation (including after this upgrade or after changing the selection) establishes a new baseline without emailing. Older observations remain in history.
 
 ## Adding more products
-Open dashboard.html in your browser to manage products visually. You can set a per-product `css_selector` (right-click the price → Inspect → copy selector) if auto-detection picks the wrong value; the monitor tries that selector first, then falls back to auto-detection.
+
+Open dashboard.html to configure the URL, currency, threshold, and optional variant ID or SKU. Export and commit products.json. A Shopify URL with ?variant=123 also selects that variant. Older price_index settings are ignored; price rank doesn't identify a variant. A CSS selector is optional and is only accepted when it identifies a single price matching the verified structured offer.

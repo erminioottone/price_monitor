@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""Price Monitor - weekly price checks with email report on price drops.
-
-Runs every Friday via GitHub Actions. An email report is sent ONLY when
-a price dropped since the previous check (rises and unchanged prices are
-recorded but not reported).
-
-Shopify product pages are read through their public .json endpoint.
-Cloudflare-protected sites (e.g. Orca.com) can be fetched via ScraperAPI
-(free tier: 1000 req/month) which renders pages with a real headless
-browser.
-
-Setup: sign up at https://www.scraperapi.com (free, no credit card needed)
-       and add SCRAPERAPI_KEY as a GitHub Actions secret.
-"""
+"""Check verified prices daily and email only qualifying drops."""
 
 import json
 import os
@@ -20,272 +7,241 @@ import re
 import smtplib
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from html import escape
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
 
-BASE_DIR      = Path(__file__).parent.parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 PRODUCTS_FILE = BASE_DIR / "products.json"
-PRICES_FILE   = BASE_DIR / "prices.json"
+PRICES_FILE = BASE_DIR / "prices.json"
 
 
-def clean_price(value):
-    s = str(value).strip()
-    s = re.sub(r'[â¬$Â£\s\xa0\u202f\u00a0]', '', s)
-    s = re.sub(r'(\d)[.](\d{3})(?=[,]|$)', r'\1\2', s)
-    s = s.replace(',', '.')
-    m = re.search(r'\d+(?:\.\d{1,2})?', s)
-    return float(m.group()) if m else None
+class PriceUnavailable(ValueError):
+    """The source didn't establish a comparable price."""
 
 
-def extract_with_selector(html, selector, min_price=10, max_price=5000):
-    """Extract prices using an explicit CSS selector (from products.json)."""
-    soup = BeautifulSoup(html, "html.parser")
-    out = []
-    try:
-        els = soup.select(selector)
-    except Exception:
-        return []
-    for el in els:
-        raw = el.get("content") or el.get("data-price-amount") or el.get_text()
-        p = clean_price(raw)
-        if p and min_price < p < max_price:
-            out.append(p)
-    return sorted(set(out))
+@dataclass(frozen=True)
+class Quote:
+    amount: float
+    selection: str
 
 
-def extract_prices_from_html(html, min_price=10, max_price=5000):
-    """Extract all plausible prices from HTML, sorted ascending."""
-    prices = []
-    seen   = set()
-    soup   = BeautifulSoup(html, "html.parser")
+def page_key(url):
+    parts = urlsplit(url)
+    return (parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"))
 
-    # 1. JSON-LD structured data
+
+def id_text(value):
+    return str(value).strip() if value is not None else ""
+
+
+def schema_type(node, name):
+    types = node.get("@type", [])
+    return name in {id_text(t).rstrip("/").rsplit("/", 1)[-1]
+                    for t in (types if isinstance(types, list) else [types])}
+
+
+def availability_is_in_stock(value):
+    return id_text(value).rstrip("/").rsplit("/", 1)[-1] == "InStock"
+
+
+def checked_amount(raw):
+    # Structured fields must contain exactly one positive amount, not a range or
+    # a string combining the former and current price.
+    raw = id_text(raw)
+    if not re.fullmatch(r"[0-9]+(?:[.,][0-9]{1,2})?", raw):
+        raise PriceUnavailable("invalid price in source")
+    amount = Decimal(raw.replace(",", "."))
+    if not Decimal(0) < amount < Decimal(1_000_000):
+        raise PriceUnavailable("price outside supported range")
+    return float(amount)
+
+
+def make_quote(observations):
+    if not observations:
+        raise PriceUnavailable("no matching in-stock offer")
+    if len(set(observations.values())) != 1:
+        raise PriceUnavailable("different in-stock prices; configure a variant ID or SKU")
+    return Quote(next(iter(observations.values())), json.dumps(sorted(observations)))
+
+
+def record_quote(observations, key, amount):
+    if key in observations and observations[key] != amount:
+        raise PriceUnavailable("conflicting prices for the same offer")
+    observations[key] = amount
+
+
+def jsonld_nodes(data):
+    if isinstance(data, list):
+        for node in data:
+            yield from jsonld_nodes(node)
+    elif isinstance(data, dict):
+        yield data
+        for key in ("@graph", "mainEntity", "hasVariant"):
+            yield from jsonld_nodes(data.get(key))
+
+
+def node_urls(node):
+    for key in ("url", "@id", "mainEntityOfPage"):
+        value = node.get(key)
+        if isinstance(value, dict):
+            value = value.get("@id") or value.get("url")
+        if isinstance(value, str) and value and not value.startswith("#"):
+            yield value
+
+
+def matching_product_nodes(soup, url):
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             data = json.loads(script.string or "")
-            items = data if isinstance(data, list) else [data]
-            for item in items:
-                offers = item.get("offers") or {}
-                if isinstance(offers, list):
-                    for o in offers:
-                        p = clean_price(str(o.get("price", "")))
-                        if p and min_price < p < max_price and p not in seen:
-                            prices.append(p); seen.add(p)
-                else:
-                    for key in ("price", "lowPrice"):
-                        val = offers.get(key) or item.get(key)
-                        if val:
-                            p = clean_price(str(val))
-                            if p and min_price < p < max_price and p not in seen:
-                                prices.append(p); seen.add(p)
-        except Exception:
-            pass
+        except (ValueError, TypeError):
+            continue
+        for node in jsonld_nodes(data):
+            if schema_type(node, "Product") and any(
+                page_key(urljoin(url, address)) == page_key(url) for address in node_urls(node)
+            ):
+                yield node
 
-    # 1b. Meta product:price:amount and data-price-amount (Magento, SFCC, custom)
-    for tag in re.findall(r'<meta\b[^>]*>', html):
-        if 'product:price:amount' in tag:
-            m = re.search(r"content=['\"](\d+(?:[.,]\d{1,2})?)['\"]", tag)
-            if m:
-                p = clean_price(m.group(1))
-                if p and min_price < p < max_price and p not in seen:
-                    prices.append(p); seen.add(p)
-    for m in re.finditer(r"data-price-amount=['\"](\d+(?:[.,]\d{1,2})?)['\"]", html):
-        p = clean_price(m.group(1))
-        if p and min_price < p < max_price and p not in seen:
-            prices.append(p); seen.add(p)
 
-    # 2. CSS selectors
-    for sel in [
-        "[itemprop='price']", "[data-price]",
-        ".price", ".price-item", ".product-price", ".current-price",
-        ".pdp-price", ".c-product-price", ".product-card__price",
-        ".price__current", ".price__sale", ".amount", ".money",
-    ]:
-        for el in soup.select(sel):
-            if el.select(sel):
+def parse_html_quote(html, url, currency, variant_id="", sku="", css_selector=None):
+    soup = BeautifulSoup(html, "html.parser")
+    observations = {}
+    for product in matching_product_nodes(soup, url):
+        offers = product.get("offers", [])
+        if isinstance(offers, dict):
+            offers = [offers]
+        if not isinstance(offers, list):
+            continue
+        for offer in offers:
+            if not isinstance(offer, dict) or not schema_type(offer, "Offer"):
                 continue
-            p = clean_price(el.get_text())
-            if p and min_price < p < max_price and p not in seen:
-                prices.append(p); seen.add(p)
+            offer_url = urljoin(url, offer.get("url") or url)
+            if page_key(offer_url) != page_key(url):
+                continue
+            offer_variant = parse_qs(urlsplit(offer_url).query).get("variant", [""])[0]
+            offer_sku = id_text(offer.get("sku") or product.get("sku"))
+            if (variant_id and variant_id != offer_variant) or (sku and sku != offer_sku):
+                continue
+            if not availability_is_in_stock(offer.get("availability")):
+                continue
+            if id_text(offer.get("priceCurrency")).upper() != currency:
+                raise PriceUnavailable("missing or unexpected offer currency")
+            key = "variant:" + offer_variant if offer_variant else (
+                "sku:" + offer_sku if offer_sku else "unlabelled-product-offer"
+            )
+            record_quote(observations, key, checked_amount(offer.get("price")))
 
-    # 3. Inline JSON price fields
-    for m in re.finditer(
-        r'"(?:price|salesPrice|listPrice|currentPrice)"\s*:\s*["\s]*(\d+(?:[.,]\d{1,2})?)',
-        html
-    ):
-        p = clean_price(m.group(1))
-        if p and min_price < p < max_price and p not in seen:
-            prices.append(p); seen.add(p)
-
-    # 4. Currency text patterns as last resort
-    if not prices:
-        for m in re.finditer(r'(\d{2,4}(?:[.,]\d{2}))\s*(?:â¬|EUR|USD|\$)', html):
-            p = clean_price(m.group(1))
-            if p and min_price < p < max_price and p not in seen:
-                prices.append(p); seen.add(p)
-
-    return sorted(prices)
+    quote = make_quote(observations)
+    if css_selector:
+        # A visual price can corroborate an offer, never assign its identity or currency.
+        try:
+            matches = soup.select(css_selector)
+        except (ValueError, NotImplementedError):
+            raise PriceUnavailable("invalid CSS selector") from None
+        if len(matches) != 1:
+            raise PriceUnavailable("CSS selector did not identify one exact price")
+        tag = matches[0]
+        if checked_amount(tag.get("content") or tag.get("data-price-amount") or tag.get_text(strip=True)) != quote.amount:
+            raise PriceUnavailable("CSS price disagrees with structured offer")
+    return quote
 
 
-# ââ ScraperAPI (bypasses Cloudflare with real headless browser) ââââââââââââââ
-
-def fetch_with_scraperapi(url, render_js=True):
-    """
-    Fetch via ScraperAPI which uses real Chrome to bypass Cloudflare.
-    Free tier: 1000 requests/month (plenty for weekly checks).
-    Sign up: https://www.scraperapi.com
-    """
-    api_key = os.environ.get("SCRAPERAPI_KEY")
-    if not api_key:
-        print("  [ScraperAPI] SCRAPERAPI_KEY not set â skipping")
-        return None
-
-    params = {
-        "api_key": api_key,
-        "url": url,
-        "render": "true" if render_js else "false",
-        "country_code": "es",
-    }
+def request_page(url):
     try:
-        print(f"  [ScraperAPI] fetching {url}")
-        r = requests.get("https://api.scraperapi.com/", params=params, timeout=60)
-        print(f"  [ScraperAPI] status={r.status_code} size={len(r.text)}")
-        if r.status_code == 200 and len(r.text) > 1000:
-            return r.text
-        else:
-            print(f"  [ScraperAPI] response too small or error: {r.text[:200]}")
-    except Exception as e:
-        print(f"  [ScraperAPI] error: {e}", file=sys.stderr)
-    return None
+        response = requests.get(url, timeout=25)
+        response.raise_for_status()
+    except requests.RequestException:
+        raise PriceUnavailable("source request failed") from None
+    if page_key(response.url) != page_key(url):
+        raise PriceUnavailable("source redirected to a different product page")
+    return response
 
 
-# ââ Shopify JSON endpoint (always works, no auth needed) ââââââââââââââââââââââ
-
-def fetch_shopify_price(url, price_index=0):
-    handle   = url.rstrip('/').split('/products/')[-1].split('?')[0]
-    domain   = url.split('/products/')[0]
-    json_url = f"{domain}/products/{handle}.json"
-    print(f"  [Shopify JSON] {json_url}")
-    r = requests.get(json_url, timeout=20,
-                     headers={"User-Agent": "Mozilla/5.0"})
-    r.raise_for_status()
-    variants = r.json().get("product", {}).get("variants", [])
-    prices   = sorted(set(float(v["price"]) for v in variants if v.get("price")))
-    print(f"  [Shopify] prices found: {prices}")
-    idx = int(price_index) if price_index is not None else 0
-    return prices[idx] if idx < len(prices) else prices[0]
-
-
-# ââ Orca via ScraperAPI âââââââââââââââââââââââââââââââââââââââââââââââââââââââ
-
-# Direct product page URLs (more reliable than category page)
-ORCA_URLS = {
-    0: "https://www.orca.com/es-es/neopreno-freedive-zen-hombre",
-    1: "https://www.orca.com/es-es/neopreno-freedive-mantra-hombre",
-}
-
-def fetch_orca_price(price_index=0):
-    idx         = int(price_index) if price_index is not None else 0
-    product_url = ORCA_URLS.get(idx, ORCA_URLS[0])
-
-    html = fetch_with_scraperapi(product_url, render_js=True)
-    if html:
-        prices = extract_prices_from_html(html)
-        if prices:
-            print(f"  [Orca] prices from ScraperAPI: {prices}")
-            return prices[0]
-        else:
-            print(f"  [Orca] ScraperAPI returned HTML but no prices found")
-            # Debug: show first 500 chars to help diagnose
-            print(f"  [Orca] HTML preview: {html[:300]}")
-
-    # Fallback: try the category page
-    category_url = "https://www.orca.com/es-es/hombre/neoprenos/apnea"
-    html = fetch_with_scraperapi(category_url, render_js=True)
-    if html:
-        prices = extract_prices_from_html(html)
-        if prices:
-            return prices[idx] if idx < len(prices) else prices[0]
-
-    return None
-
-
-# ââ Generic fallback ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
-
-def fetch_generic(url, price_index=0, css_selector=None):
-    # Try direct with realistic browser headers
-    for ua in [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 Version/17.4 Safari/605.1.15",
-    ]:
-        try:
-            r = requests.get(url, timeout=25, headers={
-                "User-Agent": ua,
-                "Accept": "text/html,application/xhtml+xml,*/*",
-                "Accept-Language": "es-ES,es;q=0.9,fr;q=0.8,en;q=0.7",
-            })
-            if r.status_code == 200 and len(r.text) > 1000:
-                if css_selector:
-                    sel_prices = extract_with_selector(r.text, css_selector)
-                    if sel_prices:
-                        idx = int(price_index) if price_index is not None else 0
-                        return sel_prices[idx] if idx < len(sel_prices) else sel_prices[0]
-                prices = extract_prices_from_html(r.text)
-                if prices:
-                    idx = int(price_index) if price_index is not None else 0
-                    return prices[idx] if idx < len(prices) else prices[0]
-        except Exception:
-            pass
-
-    # Fallback to ScraperAPI
-    html = fetch_with_scraperapi(url)
-    if html:
-        prices = extract_prices_from_html(html)
-        if prices:
-            idx = int(price_index) if price_index is not None else 0
-            return prices[idx] if idx < len(prices) else prices[0]
-
-    return None
+def shopify_quote(url, handle, currency, variant_id="", sku=""):
+    parts = urlsplit(url)
+    endpoint = urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/") + ".json", "", ""))
+    try:
+        data = request_page(endpoint).json()
+    except json.JSONDecodeError:
+        raise PriceUnavailable("Shopify did not return valid product JSON") from None
+    product = data.get("product") if isinstance(data, dict) else None
+    if not isinstance(product, dict) or product.get("handle") != handle:
+        raise PriceUnavailable("Shopify response did not match the product handle")
+    variants = product.get("variants")
+    if not isinstance(variants, list) or not variants:
+        raise PriceUnavailable("no Shopify variants found")
+    candidates = []
+    for item in variants:
+        if not isinstance(item, dict):
+            continue
+        item_id, item_sku = id_text(item.get("id")), id_text(item.get("sku"))
+        if (variant_id and item_id != variant_id) or (sku and item_sku != sku):
+            continue
+        if item.get("available") is False:
+            continue
+        if item.get("available") is not True:
+            raise PriceUnavailable("Shopify did not verify variant availability")
+        if not item_id:
+            raise PriceUnavailable("Shopify variant is missing its ID")
+        candidates.append((item_id, item))
+    if not candidates or ((variant_id or sku) and len(candidates) != 1):
+        raise PriceUnavailable("configured Shopify variant is unavailable or not unique")
+    observations = {}
+    page_quote = None
+    for item_id, item in candidates:
+        actual = id_text(item.get("currency") or product.get("currency")).upper()
+        amount = checked_amount(item.get("price"))
+        if not actual:
+            if page_quote is None:
+                page_quote = parse_html_quote(request_page(url).text, url, currency, variant_id, sku)
+            verified = json.loads(page_quote.selection)
+            item_sku = id_text(item.get("sku"))
+            same_selection = ("variant:" + item_id in verified
+                              or (item_sku and "sku:" + item_sku in verified)
+                              or (len(variants) == 1 and verified == ["unlabelled-product-offer"]))
+            if not same_selection or page_quote.amount != amount:
+                raise PriceUnavailable("Shopify and product page did not verify the same offer")
+            actual = currency
+        if actual != currency:
+            raise PriceUnavailable("unexpected Shopify currency")
+        record_quote(observations, "variant:" + item_id, amount)
+    return make_quote(observations)
 
 
-# ââ Router âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+def get_price(url, currency, variant_id=None, sku=None, css_selector=None):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+        raise PriceUnavailable("product URL must be HTTPS without credentials")
+    currency = id_text(currency).upper()
+    if not re.fullmatch(r"[A-Z]{3}", currency):
+        raise PriceUnavailable("configure a three-letter currency code")
+    query_variants = parse_qs(parts.query).get("variant", [])
+    variant_id, sku = id_text(variant_id), id_text(sku)
+    if len(query_variants) > 1 or (variant_id and query_variants and variant_id != query_variants[0]):
+        raise PriceUnavailable("conflicting variant IDs in product URL and settings")
+    variant_id = variant_id or (query_variants[0] if query_variants else "")
+    match = re.search(r"/products/([^/]+)/?$", parts.path)
+    if match and not css_selector:
+        return shopify_quote(url, unquote(match[1]), currency, variant_id, sku)
+    return parse_html_quote(request_page(url).text, url, currency, variant_id, sku, css_selector)
 
-def get_price(url, css_selector=None, price_index=0):
-    print(f"  URL: {url}")
-
-    # Shopify (always try .json endpoint first)
-    if "/products/" in url:
-        try:
-            handle = url.rstrip('/').split('/products/')[-1].split('?')[0]
-            domain = url.split('/products/')[0]
-            test   = requests.get(f"{domain}/products/{handle}.json", timeout=10,
-                                  headers={"User-Agent": "Mozilla/5.0"})
-            if test.status_code == 200 and '"product"' in test.text:
-                return fetch_shopify_price(url, price_index)
-        except Exception:
-            pass
-
-    # Orca â always use ScraperAPI
-    if "orca.com" in url:
-        return fetch_orca_price(price_index)
-
-    # Generic
-    return fetch_generic(url, price_index, css_selector)
-
-
-# ââ Email ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
 
 def send_email(subject, body_html):
-    smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-    smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+    smtp_host = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
+    smtp_port = int((os.environ.get("SMTP_PORT") or "587"))
     smtp_user = os.environ["SMTP_USER"]
     smtp_pass = os.environ["SMTP_PASS"]
     to_addr   = os.environ["NOTIFY_EMAIL"]
+    if not all((smtp_user, smtp_pass, to_addr)):
+        raise ValueError("Missing SMTP credentials or recipient")
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"]    = smtp_user
@@ -309,8 +265,8 @@ def build_email_body(drops):
         arrow = "v" if diff < 0 else "^"
         rows += (
             "<tr><td style='padding:10px 16px;border-bottom:1px solid #e5e7eb'>"
-            "<a href='" + c["url"] + "' style='color:#01696f;font-weight:600;text-decoration:none'>"
-            + c["name"] + "</a></td>"
+            "<a href='" + escape(c["url"]) + "' style='color:#01696f;font-weight:600;text-decoration:none'>"
+            + escape(c["name"]) + "</a></td>"
             "<td style='padding:10px 16px;border-bottom:1px solid #e5e7eb;text-align:center'>"
             + f"{c['old']:.2f}" + " " + cur + "</td>"
             "<td style='padding:10px 16px;border-bottom:1px solid #e5e7eb;text-align:center;"
@@ -325,7 +281,7 @@ def build_email_body(drops):
         "<div style='max-width:680px;margin:0 auto;background:#fff;border-radius:12px;"
         "box-shadow:0 4px 16px rgba(0,0,0,.08);overflow:hidden'>"
         "<div style='background:#01696f;padding:24px 32px'>"
-        "<h1 style='color:#fff;margin:0;font-size:20px'>Price Monitor â Weekly Price Drop Report</h1>"
+        "<h1 style='color:#fff;margin:0;font-size:20px'>Price Monitor | Price Drop Report</h1>"
         "<p style='color:#cedcd8;margin:4px 0 0;font-size:14px'>" + ts + "</p></div>"
         "<div style='padding:24px 32px'>"
         "<p style='color:#28251d;margin:0 0 20px'>Price drop(s) detected for <strong>"
@@ -343,75 +299,67 @@ def build_email_body(drops):
     )
 
 
-# ââ Main ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
-
 def main():
-    if not PRODUCTS_FILE.exists():
-        print("products.json not found.")
-        sys.exit(0)
-
-    products = json.loads(PRODUCTS_FILE.read_text())
-    history  = json.loads(PRICES_FILE.read_text()) if PRICES_FILE.exists() else {}
-    drops    = []
-    now_str  = datetime.now(timezone.utc).isoformat()
+    products = json.loads(PRODUCTS_FILE.read_text(encoding="utf-8"))
+    history = json.loads(PRICES_FILE.read_text(encoding="utf-8")) if PRICES_FILE.exists() else {}
+    drops, failures = [], []
+    now = datetime.now(timezone.utc).isoformat()
+    succeeded = 0
 
     for product in products:
         if product.get("active") is False:
-            print(f"Skipping (paused): {product['name']}")
+            continue
+        pid, name, url = product["id"], product["name"], product["url"]
+        currency = id_text(product.get("currency")).upper()
+        threshold = float(product.get("threshold_pct", 2))
+        try:
+            quote = get_price(url, currency, product.get("variant_id"), product.get("sku"),
+                              product.get("css_selector"))
+        except PriceUnavailable as error:
+            failure = f"{name!r}: {error}"
+            print(f"Failed price check: {failure}", file=sys.stderr)
+            failures.append(failure)
             continue
 
-        pid         = product["id"]
-        name        = product["name"]
-        url         = product["url"]
-        selector    = product.get("css_selector")
-        price_index = product.get("price_index", 0)
-        threshold   = float(product.get("threshold_pct", 2))
-        currency    = product.get("currency", "EUR")
-
-        print(f"\nChecking: {name}")
-        price = get_price(url, selector, price_index)
-
-        if price is None:
-            print(f"  ERROR: Could not extract price for {name}")
-            continue
-
-        print(f"  Current price: {price:.2f} {currency}")
-        entry = {"price": price, "checked_at": now_str}
-
-        if pid not in history:
-            print(f"  First check - recording {price:.2f} {currency} as baseline")
-            history[pid] = {"name": name, "url": url, "history": [entry]}
-        else:
-            old_price = history[pid]["history"][-1]["price"]
-            history[pid]["history"].append(entry)
-            history[pid]["history"] = history[pid]["history"][-90:]
-            drop_pct = (old_price - price) / old_price * 100 if old_price else 0
-            if price < old_price and drop_pct > max(threshold, 0.01):
-                print(f"  DROP: {old_price:.2f} -> {price:.2f} {currency} ({drop_pct:.1f}% drop)")
-                drops.append({
-                    "name": name, "url": url,
-                    "old": old_price, "new": price,
-                    "currency": currency,
-                })
-            else:
-                print(f"  No drop (was {old_price:.2f} {currency}, threshold: {threshold}%)")
-
+        succeeded += 1
+        entry = {"price": quote.amount, "checked_at": now, "currency": currency,
+                 "selection": quote.selection, "source_url": url}
+        series = history.setdefault(pid, {"name": name, "url": url, "history": []})
+        series.update(name=name, url=url)
+        saved = series["history"]
+        previous = saved[-1] if saved else {}
+        comparable = all(previous.get(field) == entry[field]
+                         for field in ("currency", "selection", "source_url"))
+        old_price = previous.get("price") if comparable else None
+        print(f"Verified price for {name!r}: {quote.amount:.2f} {currency}")
+        if old_price is None:
+            print("  Recording verified baseline without an alert")
+        elif quote.amount < old_price:
+            drop_pct = (old_price - quote.amount) / old_price * 100
+            if drop_pct >= threshold:
+                drops.append({"name": name, "url": url, "old": old_price,
+                              "new": quote.amount, "currency": currency})
+        series["history"] = (saved + [entry])[-90:]
         time.sleep(5)
 
-    PRICES_FILE.write_text(json.dumps(history, indent=2, ensure_ascii=False))
-    print(f"\nSaved price history.")
-
+    # If alert delivery fails, do not advance baselines for qualifying drops.
+    # Otherwise a transient SMTP error would silently consume those alerts.
     if drops:
-        try:
-            send_email(
-                f"[Price Monitor] Weekly report: {len(drops)} price drop(s)",
-                build_email_body(drops)
-            )
-        except KeyError as e:
-            print(f"Email not sent - missing env var: {e}", file=sys.stderr)
-    else:
-        print("No price drops detected - no report sent.")
+        send_email(f"[Price Monitor] {len(drops)} price drop(s)", build_email_body(drops))
+    if succeeded:
+        PRICES_FILE.write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n",
+                               encoding="utf-8")
+    summary = f"Verified: {succeeded}; failed: {len(failures)}; qualifying drops: {len(drops)}."
+    print(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+            print("### Price Monitor", summary, sep="\n\n", file=file)
+            if failures:
+                print(file=file)
+                for failure in failures:
+                    print("- " + escape(failure), file=file)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

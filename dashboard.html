@@ -142,9 +142,12 @@ a{color:var(--pri)}
     <div class="mh"><span class="mt" id="modTitle">Add Product</span><button class="btn bic btnG" id="closeM" aria-label="Close">✕</button></div>
     <div class="mb">
       <div class="fg"><label for="fN">Product name *</label><input type="text" id="fN" placeholder="e.g. Sony WH-1000XM5 Headphones"></div>
-      <div class="fg"><label for="fU">Product URL *</label><input type="url" id="fU" placeholder="https://www.amazon.fr/dp/..."><p class="fh">Works with Amazon, Fnac, Cdiscount, Darty, Boulanger and most e-commerce sites.</p></div>
-      <div class="fg"><label for="fS">CSS Selector <em style="font-weight:400;color:var(--txM)">(optional)</em></label><input type="text" id="fS" placeholder=".price, #product-price"><p class="fh">Leave empty for auto-detection. Right-click the price → Inspect → copy selector.</p></div>
-      <div class="fg"><label for="fT">Alert threshold (%)</label><input type="number" id="fT" value="1" min="0" max="100" step="0.5"><p class="fh">Alert when price changes by at least this %. Use 0 for any change.</p></div>
+      <div class="fg"><label for="fU">Product URL *</label><input type="url" id="fU" placeholder="https://www.amazon.fr/dp/..."><p class="fh">Use the exact HTTPS product page; the store must publish verifiable price and availability.</p></div>
+      <div class="fg"><label for="fS">CSS Selector <em style="font-weight:400;color:var(--txM)">(optional)</em></label><input type="text" id="fS" placeholder=".price, #product-price"><p class="fh">Optional: this price must match the verified offer.</p></div>
+      <div class="fg"><label for="fC">Currency *</label><input type="text" id="fC" value="EUR" maxlength="3"></div>
+      <div class="fg"><label for="fV">Variant ID (optional)</label><input type="text" id="fV" placeholder="Shopify variant ID"></div>
+      <div class="fg"><label for="fK">SKU (optional)</label><input type="text" id="fK" placeholder="Exact store SKU"></div>
+      <div class="fg"><label for="fT">Alert threshold (%)</label><input type="number" id="fT" value="1" min="0" max="100" step="0.5"><p class="fh">Alert when a verified price drops by at least this %. Use 0 for any drop.</p></div>
       <div class="fg"><label style="display:flex;align-items:center;gap:var(--s2);cursor:pointer"><input type="checkbox" id="fAc" checked style="width:auto"> Active (monitor this product)</label></div>
     </div>
     <div class="mf"><button class="btn btnG" id="cancelM">Cancel</button><button class="btn btnP" id="saveM">Save product</button></div>
@@ -166,7 +169,7 @@ a{color:var(--pri)}
       </div>
       <div style="margin-top:var(--s8);padding:var(--s4);background:var(--warnHL);border-radius:var(--rmd);border-left:3px solid var(--warn)">
         <strong style="color:var(--warn);font-size:var(--sm)">GitHub Free Tier usage</strong>
-        <p style="font-size:var(--xs);color:var(--txM);margin-top:var(--s1)">4 runs/day × ~1 min ≈ 120 min/month. Free tier includes 2,000 min/month for private repos — you use only 6%.</p>
+        <p style="font-size:var(--xs);color:var(--txM);margin-top:var(--s1)">The monitor runs once per day at 09:00 UTC. See GitHub Actions for run time and billing.</p>
       </div>
     </div>
     <div class="mf"><button class="btn btnP" id="closeSOk">Got it! 🚀</button></div>
@@ -191,13 +194,14 @@ function render(){
     tr.innerHTML=`<td><div class="pn">${esc(p.name)}</div><a class="pu" href="${esc(p.url)}" target="_blank" rel="noopener" title="${esc(p.url)}">${esc(p.url)}</a></td><td><span style="font-family:var(--fm);font-size:var(--xs)">${p.thr??1}%</span></td><td><code>${p.sel?esc(p.sel):'—'}</code></td><td><span class="badge ${a?'ba':'bp'}">${a?'● Active':'○ Paused'}</span></td><td style="text-align:right;white-space:nowrap"><button class="btn btnG bsm" onclick="openM('${p.id}')">✏️ Edit</button> <button class="btn btnD bsm" onclick="delP('${p.id}')">🗑</button></td>`;
     tb.appendChild(tr);
   });
-  const ex=products.map(p=>({id:p.id,name:p.name,url:p.url,css_selector:p.sel||null,threshold_pct:p.thr??1,active:p.active!==false}));
+  const ex=products.map(p=>({id:p.id,name:p.name,url:p.url,css_selector:p.sel||null,currency:p.currency||"EUR",variant_id:p.variant_id||null,sku:p.sku||null,threshold_pct:p.thr??1,active:p.active!==false}));
   document.getElementById('jsonOut').textContent=JSON.stringify(ex,null,2);
 }
 function openM(id){
   eid=id||null;const p=id?products.find(x=>x.id===id):null;
   document.getElementById('modTitle').textContent=id?'Edit Product':'Add Product';
   document.getElementById('fN').value=p?.name||'';document.getElementById('fU').value=p?.url||'';
+  document.getElementById('fC').value=p?.currency||'EUR';document.getElementById('fV').value=p?.variant_id||'';document.getElementById('fK').value=p?.sku||'';
   document.getElementById('fS').value=p?.sel||'';document.getElementById('fT').value=p?.thr??1;
   document.getElementById('fAc').checked=p?.active!==false;
   document.getElementById('prodOv').classList.add('open');
@@ -206,11 +210,13 @@ function openM(id){
 function closeM(){document.getElementById('prodOv').classList.remove('open');eid=null}
 function saveM(){
   const n=document.getElementById('fN').value.trim(),u=document.getElementById('fU').value.trim();
-  const s=document.getElementById('fS').value.trim(),t=parseFloat(document.getElementById('fT').value)||1;
+  const s=document.getElementById('fS').value.trim(),t=parseFloat(document.getElementById('fT').value);
+  const currency=document.getElementById('fC').value.trim().toUpperCase(),variant_id=document.getElementById('fV').value.trim(),sku=document.getElementById('fK').value.trim();
+  if(!/^[A-Z]{3}$/.test(currency)){document.getElementById('fC').focus();return}
   const a=document.getElementById('fAc').checked;
   if(!n){document.getElementById('fN').focus();return}if(!u){document.getElementById('fU').focus();return}
-  if(eid){const i=products.findIndex(p=>p.id===eid);products[i]={...products[i],name:n,url:u,sel:s||null,thr:t,active:a};alert2('"'+n+'" updated.')}
-  else{products.push({id:uid(),name:n,url:u,sel:s||null,thr:t,active:a});alert2('"'+n+'" added! Copy the JSON below and commit.')}
+  if(eid){const i=products.findIndex(p=>p.id===eid);products[i]={...products[i],name:n,url:u,sel:s||null,currency,variant_id,sku,thr:Number.isFinite(t)?t:1,active:a};alert2('"'+n+'" updated.')}
+  else{products.push({id:uid(),name:n,url:u,sel:s||null,currency,variant_id,sku,thr:Number.isFinite(t)?t:1,active:a});alert2('"'+n+'" added! Copy the JSON below and commit.')}
   save();render();closeM();
 }
 function delP(id){const p=products.find(x=>x.id===id);if(!confirm('Remove "'+p?.name+'"?'))return;products=products.filter(x=>x.id!==id);save();render();alert2('Removed.')}
