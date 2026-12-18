@@ -1,48 +1,40 @@
-name: "Price Monitor"
+name: Price Monitor
 
 on:
   schedule:
-    # Weekly report — every Friday at 09:00 UTC (11:00 Paris time)
-    - cron: "0 9 * * 5"
-  workflow_dispatch:
+    - cron: "0 9 * * *"   # daily at 09:00 UTC, adjust to your needs
+  workflow_dispatch:       # allows manual runs from the Actions tab
+
+concurrency:
+  group: price-monitor
+  cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: write           # needed to push the commit back
 
 jobs:
   check-prices:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
     steps:
-      - name: "Checkout"
+      - name: Checkout
         uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: "Set up Python"
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
 
-      - name: "Install dependencies"
+      - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: "Run price monitor"
-        env:
-          SMTP_HOST:      ${{ secrets.SMTP_HOST }}
-          SMTP_PORT:      ${{ secrets.SMTP_PORT }}
-          SMTP_USER:      ${{ secrets.SMTP_USER }}
-          SMTP_PASS:      ${{ secrets.SMTP_PASS }}
-          SCRAPERAPI_KEY: ${{ secrets.SCRAPERAPI_KEY }}
-          NOTIFY_EMAIL:   ${{ secrets.NOTIFY_EMAIL }}
-        run: python src/monitor.py
+      - name: Run price monitor
+        run: python price_monitor.py
 
-      - name: "Commit price history"
+      - name: Commit price history
         run: |
-          git config user.name  "github-actions[bot]"
+          git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add prices.json
-          git diff --staged --quiet || git commit -m "chore: update price history [$(date -u '+%Y-%m-%d %H:%M UTC')]"
-          git push
+          git add .
+          git commit -m "chore: update price history [$(date -u '+%Y-%m-%d %H:%M UTC')]" || echo "Nothing to commit"
+          git pull --rebase origin main
+          git push origin main
