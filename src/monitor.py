@@ -42,6 +42,22 @@ def clean_price(value):
     return float(m.group()) if m else None
 
 
+def extract_with_selector(html, selector, min_price=10, max_price=5000):
+    """Extract prices using an explicit CSS selector (from products.json)."""
+    soup = BeautifulSoup(html, "html.parser")
+    out = []
+    try:
+        els = soup.select(selector)
+    except Exception:
+        return []
+    for el in els:
+        raw = el.get("content") or el.get("data-price-amount") or el.get_text()
+        p = clean_price(raw)
+        if p and min_price < p < max_price:
+            out.append(p)
+    return sorted(set(out))
+
+
 def extract_prices_from_html(html, min_price=10, max_price=5000):
     """Extract all plausible prices from HTML, sorted ascending."""
     prices = []
@@ -69,6 +85,19 @@ def extract_prices_from_html(html, min_price=10, max_price=5000):
                                 prices.append(p); seen.add(p)
         except Exception:
             pass
+
+    # 1b. Meta product:price:amount and data-price-amount (Magento, SFCC, custom)
+    for tag in re.findall(r'<meta\b[^>]*>', html):
+        if 'product:price:amount' in tag:
+            m = re.search(r"content=['\"](\d+(?:[.,]\d{1,2})?)['\"]", tag)
+            if m:
+                p = clean_price(m.group(1))
+                if p and min_price < p < max_price and p not in seen:
+                    prices.append(p); seen.add(p)
+    for m in re.finditer(r"data-price-amount=['\"](\d+(?:[.,]\d{1,2})?)['\"]", html):
+        p = clean_price(m.group(1))
+        if p and min_price < p < max_price and p not in seen:
+            prices.append(p); seen.add(p)
 
     # 2. CSS selectors
     for sel in [
@@ -188,7 +217,7 @@ def fetch_orca_price(price_index=0):
 
 # ââ Generic fallback ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
 
-def fetch_generic(url, price_index=0):
+def fetch_generic(url, price_index=0, css_selector=None):
     # Try direct with realistic browser headers
     for ua in [
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
@@ -201,6 +230,11 @@ def fetch_generic(url, price_index=0):
                 "Accept-Language": "es-ES,es;q=0.9,fr;q=0.8,en;q=0.7",
             })
             if r.status_code == 200 and len(r.text) > 1000:
+                if css_selector:
+                    sel_prices = extract_with_selector(r.text, css_selector)
+                    if sel_prices:
+                        idx = int(price_index) if price_index is not None else 0
+                        return sel_prices[idx] if idx < len(sel_prices) else sel_prices[0]
                 prices = extract_prices_from_html(r.text)
                 if prices:
                     idx = int(price_index) if price_index is not None else 0
@@ -241,7 +275,7 @@ def get_price(url, css_selector=None, price_index=0):
         return fetch_orca_price(price_index)
 
     # Generic
-    return fetch_generic(url, price_index)
+    return fetch_generic(url, price_index, css_selector)
 
 
 # ââ Email ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ

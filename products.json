@@ -8,5 +8,65 @@
     "threshold_pct": 0,
     "currency": "USD",
     "active": true
+  },
+  {
+    "id": "rab-microlight-shield-waterproof-down-jacket",
+    "name": "Rab Men's Microlight Shield Waterproof Down Jacket",
+    "url": "https://rab.equipment/eu/mens-microlight-shield-waterproof-down-jacket",
+    "css_selector": null,
+    "price_index": 0,
+    "threshold_pct": 2,
+    "currency": "EUR",
+    "active": true
+  },
+  {
+    "id": "rab-microlight-down-jacket",
+    "name": "Rab Men's Microlight Down Jacket",
+    "url": "https://rab.equipment/eu/mens-microlight-down-jacket",
+    "css_selector": null,
+    "price_index": 0,
+    "threshold_pct": 2,
+    "currency": "EUR",
+    "active": true
+  },
+  {
+    "id": "kway-le-vrai-4-claude-warm",
+    "name": "K-Way Le Vrai 4.0 Claude Warm",
+    "url": "https://k-way.fr/products/vestes-unisexe-le-vrai-4-0-claude-warm-noir-pur-k61273w-usy",
+    "css_selector": null,
+    "price_index": 0,
+    "threshold_pct": 2,
+    "currency": "EUR",
+    "active": true
+  },
+  {
+    "id": "montura-vertigo-primaloft-jacket",
+    "name": "Montura Vertigo Primaloft Jacket",
+    "url": "https://www.montura.com/products/vertigo-primaloft-jacket-steel-blue",
+    "css_selector": null,
+    "price_index": 0,
+    "threshold_pct": 2,
+    "currency": "EUR",
+    "active": true
+  },
+  {
+    "id": "patagonia-mens-nano-puff",
+    "name": "Patagonia Men's Nano Puff Insulated Jacket",
+    "url": "https://eu.patagonia.com/fr/fr/product/mens-nano-puff-insulated-jacket/84213.html",
+    "css_selector": null,
+    "price_index": 0,
+    "threshold_pct": 2,
+    "currency": "EUR",
+    "active": true
+  },
+  {
+    "id": "arcteryx-atom-jacket-mens",
+    "name": "Arc'teryx Atom Jacket Men's",
+    "url": "https://arcteryx.com/fr/en/shop/mens/atom-jacket-9561",
+    "css_selector": null,
+    "price_index": 0,
+    "threshold_pct": 2,
+    "currency": "EUR",
+    "active": true
   }
 ]
